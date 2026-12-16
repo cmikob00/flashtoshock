@@ -1,0 +1,16 @@
+{
+  "video": "Screen Recording 2026-12-12 at 21.58.05.mov",
+  "flash_s": 2.25,
+  "bang_s": 6.374784580498866,
+  "dt_s": 4.1248,
+  "u_dt_s": 0.0257,
+  "u_dt_k2_s": 0.0513,
+  "method": "audio onset",
+  "camera_jolt_s": 6.5,
+  "budget_s": {
+    "flash: source frame interval": 0.00962250448649373,
+    "flash: capture interval": 0.004811252243246865,
+    "bang: audio onset pick": 0.003,
+    "audio/video sync": 0.023094010767585032
+  }
+}
