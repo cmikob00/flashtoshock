@@ -1,0 +1,6 @@
+[server]
+maxUploadSize = 5000        # MB; screen recordings can be large
+headless = false
+
+[browser]
+gatherUsageStats = false

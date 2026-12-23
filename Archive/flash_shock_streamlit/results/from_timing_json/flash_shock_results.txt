@@ -1,0 +1,10 @@
+UNCLASSIFIED
+Solve for yield (weak) 2026-12-23 08:19:33
+t = 4.1248 +/- 0.0257 s (1 sigma); T = 0.0 +/- 2.0 C
+d = 1500.0 +/- 20.0 m; wind 0.0 +/- 3.0 m/s
+surface burst, reflection factor 1.60 to 2.00
+Sound speed 331.3 m/s; acoustic range 1367 m; mean Mach 1.098
+Nominal source yield: 0.1028 kt TNT equivalent (1 kt = 4.184e12 J)
+Median: 0.1023 kt; 68%: 0.05164 to 0.1843; 95%: 0.02302 to 0.2898
+TNT mass at 4.6 MJ/kg: median 93.1 t; 95% 20.9 to 264 t
+Samples with no shock solution: 0.0%

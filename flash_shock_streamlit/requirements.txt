@@ -1,0 +1,6 @@
+av
+numpy
+pillow
+matplotlib
+pandas
+streamlit>=1.43
