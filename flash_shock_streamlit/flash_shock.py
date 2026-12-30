@@ -22,6 +22,9 @@ P0, H, RS, GAM, LAPSE = 101325.0, 8000.0, 287.05, 1.4, 0.0065
 U, V, W_, P, Q = 0.45, 1.0, 15.0, 1.4, 0.3   # Wei & Hargather (2021), eq. 16
 MODEL_ERR = 0.20   # default 1-sigma fractional error of the Wei-Hargather energy mapping (assumed,
                    # not a published fit error: the paper gives none; see README)
+T_STRONG = 0.0133  # auto mode: t* below this -> strong-shock model (where the weak and strong
+                   # r*(t*) curves intersect; mean Mach about 13). Overridable: --strong-below
+MODELS = ("auto", "weak", "strong")
 
 
 # ---------------- Physics ----------------
@@ -94,6 +97,73 @@ def solve_hob(t, w_kt, t_c, terr, model):
     return np.where(valid, 0.5 * (lo + hi), np.nan)
 
 
+# ---------------- Shock-regime sensing (auto mode) ----------------
+# The functions above are unchanged. Auto mode only chooses, per sample, which of the two existing
+# models to apply. The rule is on t* = t*c/lc at the sensor: strong-shock (Taylor-Sedov) model
+# below T_STRONG, the full Wei-Hargather (weak) model otherwise. T_STRONG is where the two curves
+# r*(t*) cross, so the yield is continuous across the switch (no artificial step), and it lies
+# inside the strong model's validity range (t* < 0.02).
+def solve_yield_any(d, t, rho, a, model, thr=T_STRONG):
+    """solve_yield for 'weak', 'strong' or 'auto'. Returns (kt, t*, strong_used)."""
+    if model != "auto":
+        y, ts = solve_yield(d, t, rho, a, model)
+        return y, ts, np.full(y.shape, model == "strong")
+    y, ts = solve_yield(d, t, rho, a, "weak")
+    strong = np.isfinite(ts) & (ts < thr)          # t* sensed with the weak solution
+    if strong.any():
+        y_s, ts_s = solve_yield(d, t, rho, a, "strong")
+        y, ts = np.where(strong, y_s, y), np.where(strong, ts_s, ts)
+    return y, ts, strong
+
+
+def t_star_hob(t, w_kt, t_c, terr):
+    """t* at the sensor for a known yield: t*c/lc with the ground atmosphere (no solve needed)."""
+    _, _, rho, a = atmos(terr, t_c, terr)
+    return t * a / (np.asarray(w_kt, float) * KT / (rho * a**2))**(1 / 3)
+
+
+def solve_hob_any(t, w_kt, t_c, terr, model, thr=T_STRONG):
+    """solve_hob for 'weak', 'strong' or 'auto'. Returns (HOB m, strong_used)."""
+    t, w_kt = np.broadcast_arrays(np.atleast_1d(t), np.atleast_1d(w_kt))
+    if model != "auto":
+        h = solve_hob(t, w_kt, t_c, terr, model)
+        return h, np.full(h.shape, model == "strong")
+    h = solve_hob(t, w_kt, t_c, terr, "weak")
+    strong = t_star_hob(t, w_kt, t_c, terr) < thr
+    if strong.any():
+        hs = solve_hob(t[strong], w_kt[strong], t_c, terr, "strong")
+        h[strong] = np.where(np.isnan(hs), h[strong], hs)      # no strong solution: keep weak
+        strong[strong] = ~np.isnan(hs)
+    return h, strong
+
+
+def regime_report(mode, model, thr, ts_sense, regime, strong_frac, alt_model=None, alt=None, nom=None):
+    """Report lines about the shock regime. Lines starting WARNING are shown prominently."""
+    sensed = "strong" if np.isfinite(ts_sense) and ts_sense < thr else "weak"
+    tx = f"t* = {ts_sense:.3g}" if np.isfinite(ts_sense) else "t* undefined (no solution)"
+    rule = f"strong-shock model when t* < {thr:g}"
+    if mode == "yield":
+        rule += f" (mean Mach above about {rstar_weak(thr) / thr:.0f})"
+    out = []
+    if model == "auto":
+        out.append(f"Shock regime: {regime.upper()} (auto-sensed, nominal {tx}; {rule}).")
+        if 0.0 < strong_frac < 1.0:
+            out.append(f"Note: {100 * strong_frac:.0f}% of Monte Carlo samples were sensed strong and "
+                       "the rest weak, because the nominal is close to the switch.")
+    else:
+        out.append(f"Shock model: {model.upper()} (set by user). Auto-sense would choose "
+                   f"{sensed.upper()} (nominal {tx}; {rule}).")
+        if model == "weak" and sensed == "strong":
+            out.append("WARNING: the shock is in the strong regime here but the weak model was forced; "
+                       "the weak fit departs from Taylor-Sedov at small t*. Use auto or strong.")
+    if alt is not None and np.isfinite(alt) and nom:
+        unit = "kt" if mode == "yield" else "m"
+        fmt = "{:.4g}" if mode == "yield" else "{:.1f}"
+        out.append(f"Nominal under the {alt_model} model instead: " + fmt.format(alt) + f" {unit} "
+                   f"({100 * (alt / nom - 1):+.0f}% vs the value reported above).")
+    return out
+
+
 # ---------------- Plot helpers ----------------
 def new_fig(title, ncols=1):
     fig = Figure(figsize=(10, 6))
@@ -157,7 +227,12 @@ def add_solver_args(p):
                    help="surface reflection factor range (free-air equivalent / true yield)")
     p.add_argument("--yield-kt", type=float, help="nominal yield (hob mode)")
     p.add_argument("--yield-unc", type=float, default=0.0, help="1 sigma, kt")
-    p.add_argument("--model", choices=["weak", "strong"], default="weak")
+    p.add_argument("--model", choices=list(MODELS), default="auto",
+                   help="shock model: auto (default) senses the regime and uses the weak model unless "
+                        "the shock is strong; weak or strong force that model")
+    p.add_argument("--strong-below", type=float, default=T_STRONG, metavar="TSTAR",
+                   help="auto mode: use the strong-shock model when t* is below this (default "
+                        f"{T_STRONG:g}, mean Mach about 13)")
     p.add_argument("--model-err", type=float, default=MODEL_ERR,
                    help="1 sigma fractional error of the Wei-Hargather energy mapping, applied as a "
                         "lognormal factor (0 = statistical uncertainty only)")
@@ -169,6 +244,9 @@ def add_solver_args(p):
 def check_args(a, ap):
     if not 0.0 <= a.model_err <= 1.0:
         ap.error("--model-err must be between 0 and 1")
+    if not 0.0 < getattr(a, "strong_below", T_STRONG) <= 0.02:
+        ap.error("--strong-below must be above 0 and no more than 0.02 (the strong model is not "
+                 "valid beyond t* = 0.02)")
     if a.mode == "yield" and (a.distance is None or a.distance_unc is None):
         ap.error("yield mode needs --distance and --distance-unc")
     if a.mode == "hob" and a.yield_kt is None:
@@ -179,6 +257,9 @@ def analyze(a, t_m, t_u):
     rng = np.random.default_rng(1)
     n = a.samples
     temp, terr, model = a.temp, a.elevation, a.model
+    thr = float(getattr(a, "strong_below", T_STRONG))   # auto mode: strong below this t*
+    if model not in MODELS:
+        raise SystemExit(f"shock model must be one of {', '.join(MODELS)}")
     sm = float(getattr(a, "model_err", MODEL_ERR))   # model-error sigma, fractional
     if not 0.0 <= sm <= 1.0:
         raise SystemExit("model error must be between 0 and 1")
@@ -200,15 +281,21 @@ def analyze(a, t_m, t_u):
             _, _, rho_s, c_s = atmos(terr, temp_s, terr)
             d_s = rng.normal(d_m, d_u, n)
             w_s = rng.normal(wind, a.wind_unc, n)
-            y_s = solve_yield(d_s - w_s * t_s, t_s, rho_s, c_s, model)[0]
+            y_s, _, strong_s = solve_yield_any(d_s - w_s * t_s, t_s, rho_s, c_s, model, thr)
             y_s = y_s / rng.uniform(r_lo, r_hi, n)
             f_s = np.exp(rng.normal(0.0, sm, n))   # model error, drawn last: other samples unchanged
             none = np.isnan(y_s).mean()
+            strong_frac = float(strong_s[~np.isnan(y_s)].mean()) if (~np.isnan(y_s)).any() else 0.0
             y_s = np.nan_to_num(y_s, nan=0.0)
             y_stat = y_s                           # statistical uncertainty only
             y_s = y_stat / f_s                     # plus Wei-Hargather model error
-            y_nom, ts_nom = solve_yield(d_m - wind * t_m, t_m, rho, c, model)
+            y_nom, ts_nom, strong_nom = solve_yield_any(d_m - wind * t_m, t_m, rho, c, model, thr)
             y_nom, ts_nom = y_nom[0] / refl, ts_nom[0]
+            ts_sense = solve_yield(d_m - wind * t_m, t_m, rho, c, "weak")[1][0]   # t* the rule looks at
+            regime = "strong" if strong_nom[0] else "weak"
+            alt_model, alt = ("weak" if regime == "strong" else "strong"), None
+            if np.isfinite(ts_sense) and ts_sense <= 3 * thr:     # near or inside the strong range
+                alt = solve_yield(d_m - wind * t_m, t_m, rho, c, alt_model)[0][0] / refl
             q, q_stat = pct(y_s), pct(y_stat)
             tnt = q * KT / E_TNT / 1000
             lines += [
@@ -232,7 +319,11 @@ def analyze(a, t_m, t_u):
             if np.isnan(y_nom):
                 lines.append("WARNING: no nominal solution (arrival not faster than sound).")
             if model == "strong" and not ts_nom < 0.02:
-                lines.append("WARNING: strong model invalid here; use --model weak.")
+                lines.append("WARNING: strong model invalid here; use --model auto or weak.")
+            reg = regime_report("yield", model, thr, ts_sense, regime, strong_frac, alt_model, alt, y_nom)
+            lines += reg
+            model_txt = f"auto: {regime}" if model == "auto" else model
+            lines[1] = lines[1].replace(f"({model})", f"(shock model {model_txt})")
 
             LAST_SUMMARY.clear()
             LAST_SUMMARY.update(
@@ -241,6 +332,9 @@ def analyze(a, t_m, t_u):
                 tnt_t=[float(v) for v in tnt], none_fraction=float(none), model_err=sm,
                 p2_5_stat=float(q_stat[0]), p97_5_stat=float(q_stat[4]),
                 mean_mach=float((d_m - wind * t_m) / (c * t_m)),
+                model=model, regime=regime, regime_source="auto-sensed" if model == "auto" else "set by user",
+                t_star=float(ts_sense), strong_fraction=strong_frac, strong_below=thr,
+                regime_notes=[ln for ln in reg if not ln.startswith("WARNING")],
                 warnings=[ln for ln in lines if ln.startswith("WARNING")])
             if np.isnan(y_nom):
                 head = "No nominal solution (arrival not faster than sound): quote an upper limit only"
@@ -249,14 +343,14 @@ def analyze(a, t_m, t_u):
             det1 = (f"median {q[2]:.4g} kt   |   68%: {q[1]:.4g} to {q[3]:.4g} kt   |   "
                     f"95%: {q[0]:.4g} to {q[4]:.4g} kt")
             det2 = (f"inputs: t = {t_m:.3f} +/- {t_u:.3f} s,  d = {d_m:.0f} +/- {d_u:.0f} m,  "
-                    f"T = {temp:.1f} +/- {a.temp_unc:.1f} C,  {a.burst} burst,  {model} model,  "
+                    f"T = {temp:.1f} +/- {a.temp_unc:.1f} C,  {a.burst} burst,  {model_txt} model,  "
                     + (f"incl. {100 * sm:.0f}% model error" if sm > 0 else "no model error"))
 
             fig, ax = new_fig("Yield vs. Distance")
             d = np.linspace(max(1, d_m - 3 * d_u - 1), d_m + 3 * d_u + 1, 400)
             for dt_, style, label in ((0, "b-", "t"), (-2 * t_u, "b:", "t - 2 sigma"),
                                       (2 * t_u, "b--", "t + 2 sigma")):
-                y = solve_yield(d - wind * t_m, t_m + dt_, rho, c, model)[0] / refl
+                y = solve_yield_any(d - wind * t_m, t_m + dt_, rho, c, model, thr)[0] / refl
                 ax.plot(d, y, style, label=label)
             ax.axvspan(d_m - d_u, d_m + d_u, color="green", alpha=0.12, label="distance 1 sigma")
             if not np.isnan(y_nom):
@@ -291,6 +385,8 @@ def analyze(a, t_m, t_u):
                 ax.loglog(x, x**0.4, "r--", label="Strong (Taylor)")
                 ax.loglog(x, rstar_weak(x), color="orange", label="Wei-Hargather")
                 ax.loglog(x, x, "g:", label="Acoustic")
+                if model == "auto":
+                    ax.axvline(thr, color="gray", ls="-.", label=f"auto switch (t* = {thr:g})")
                 lc = (y_nom * refl * KT / (rho * c**2))**(1 / 3)   # free-air energy
                 ax.scatter(t_m * c / lc, (d_m - wind * t_m) / lc, zorder=5, label="Measurement")
                 ax.set(xlabel="t*", ylabel="r*")
@@ -304,11 +400,23 @@ def analyze(a, t_m, t_u):
             y_s = np.maximum(rng.normal(w_nom, w_u, n), 1e-6)
             f_s = np.exp(rng.normal(0.0, sm, n))   # model error, drawn last: other samples unchanged
             t_adj = t_s * np.sqrt((temp_s + 273.15) / (temp + 273.15))
-            h_stat = solve_hob(t_adj, y_s, temp, terr, model)      # statistical uncertainty only
-            h_s = h_stat if sm == 0 else solve_hob(t_adj, y_s * f_s, temp, terr, model)
-            h_nom = solve_hob(t_m, w_nom, temp, terr, model)[0]
+            h_stat, strong_h = solve_hob_any(t_adj, y_s, temp, terr, model, thr)   # statistical only
+            if sm != 0:
+                h_s, strong_h = solve_hob_any(t_adj, y_s * f_s, temp, terr, model, thr)
+            else:
+                h_s = h_stat
+            strong_frac = float(strong_h[~np.isnan(h_s)].mean()) if (~np.isnan(h_s)).any() else 0.0
+            h_nom, strong_nom = solve_hob_any(t_m, w_nom, temp, terr, model, thr)
+            h_nom, strong_nom = h_nom[0], strong_nom[0]
             if np.isnan(h_nom):
                 raise SystemExit("No HOB solution for these inputs.")
+            ts_sense = float(t_star_hob(t_m, w_nom, temp, terr))
+            regime = "strong" if strong_nom else "weak"
+            alt_model, alt = ("weak" if regime == "strong" else "strong"), None
+            if ts_sense <= 3 * thr:                                # near or inside the strong range
+                alt = solve_hob(t_m, w_nom, temp, terr, alt_model)[0]
+            model_txt = f"auto: {regime}" if model == "auto" else model
+            lines[1] = lines[1].replace(f"({model})", f"(shock model {model_txt})")
             q, q_stat = pct(h_s), pct(h_stat)
             lines += [f"Yield = {w_nom:.4g} +/- {w_u:.4g} kt", f"Nominal HOB: {h_nom:.1f} m AGL",
                       f"Median: {q[2]:.1f} m; 68%: {q[1]:.1f} to {q[3]:.1f}; 95%: {q[0]:.1f} to {q[4]:.1f}"]
@@ -319,18 +427,23 @@ def analyze(a, t_m, t_u):
                           f"68%: {q_stat[1]:.1f} to {q_stat[3]:.1f}; 95%: {q_stat[0]:.1f} to {q_stat[4]:.1f}"]
             else:
                 lines.append("Model error: NOT included (--model-err 0); intervals are statistical only.")
+            reg = regime_report("hob", model, thr, ts_sense, regime, strong_frac, alt_model, alt, h_nom)
+            lines += reg
             LAST_SUMMARY.clear()
             LAST_SUMMARY.update(
                 mode="hob", unit="m", nominal=float(h_nom), median=float(q[2]), p16=float(q[1]),
                 p84=float(q[3]), p2_5=float(q[0]), p97_5=float(q[4]), none_fraction=0.0, model_err=sm,
                 p2_5_stat=float(q_stat[0]), p97_5_stat=float(q_stat[4]),
+                model=model, regime=regime, regime_source="auto-sensed" if model == "auto" else "set by user",
+                t_star=ts_sense, strong_fraction=strong_frac, strong_below=thr,
+                regime_notes=[ln for ln in reg if not ln.startswith("WARNING")],
                 warnings=[ln for ln in lines if ln.startswith("WARNING")])
 
             fig, ax = new_fig("HOB vs. Yield")
             wg = np.linspace(max(1e-6, w_nom - 3 * w_u), w_nom + 3 * w_u + 1e-6, 60)
-            ax.plot(wg, solve_hob(t_m, wg, temp, terr, model), "b", label="t")
-            ax.fill_between(wg, solve_hob(t_m - 2 * t_u, wg, temp, terr, model),
-                            solve_hob(t_m + 2 * t_u, wg, temp, terr, model),
+            ax.plot(wg, solve_hob_any(t_m, wg, temp, terr, model, thr)[0], "b", label="t")
+            ax.fill_between(wg, solve_hob_any(t_m - 2 * t_u, wg, temp, terr, model, thr)[0],
+                            solve_hob_any(t_m + 2 * t_u, wg, temp, terr, model, thr)[0],
                             alpha=0.2, label="t +/- 2 sigma")
             ax.plot([w_nom], [h_nom], "ro", ms=8, zorder=5, label="nominal")
             ax.set(xlabel="Yield (kt)", ylabel="HOB AGL (m)")
@@ -339,7 +452,7 @@ def analyze(a, t_m, t_u):
                    f"median {q[2]:.1f} m   |   68%: {q[1]:.1f} to {q[3]:.1f} m   |   "
                    f"95%: {q[0]:.1f} to {q[4]:.1f} m",
                    f"inputs: yield = {w_nom:.4g} +/- {w_u:.4g} kt,  t = {t_m:.3f} +/- {t_u:.3f} s,  "
-                   f"T = {temp:.1f} +/- {a.temp_unc:.1f} C,  {model} model,  "
+                   f"T = {temp:.1f} +/- {a.temp_unc:.1f} C,  {model_txt} model,  "
                    + (f"incl. {100 * sm:.0f}% model error" if sm > 0 else "no model error"))
             emit(fig, pdf, top=0.85)
             plot_atmos(max(100, h_nom), temp, terr, pdf)

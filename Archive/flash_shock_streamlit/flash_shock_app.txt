@@ -29,6 +29,12 @@ SOURCES = {"Video file(s)": "video",
            "timing.json from an earlier run": "json",
            "Type the time": "typed"}
 MODES = {"Yield (given distance)": "yield", "Height of burst (given yield)": "hob"}
+MODEL_LABELS = {"weak": "weak (recommended)", "strong": "strong (close-in, high Mach only)"}
+MODEL_HELP = ("Weak (default): the full Wei-Hargather fit. It covers the whole range from the very "
+              "strong near field out to the acoustic far field, so use it unless you have a reason "
+              "not to. Strong: the strong-shock power law only (radius grows as time^0.4). It is "
+              "valid only very close to the source, where the mean shock speed is above about "
+              "Mach 10 (t* below 0.02). The report warns when strong is used outside that range.")
 
 
 # ---------------------------------------------------------------- defaults
@@ -231,13 +237,16 @@ def process(label, a, t_manual=None, method="entered manually"):
         else:
             timing = dict(dt_s=t_manual[0], u_dt_s=t_manual[1], method=method)
             kind = "manual"
-        report = fs.analyze(a, timing["dt_s"], timing["u_dt_s"])
+        with fs.MPL_LOCK:
+            report = fs.analyze(a, timing["dt_s"], timing["u_dt_s"])
+        summary = dict(fs.LAST_SUMMARY)
     finally:
         fs.FIGURE_SINK = None
     out = Path(a.out)
     rd = lambda n: (out / n).read_bytes() if (out / n).is_file() else None
     hand = (a.flash is not None, a.bang is not None) if kind == "video" else (False, False)
-    return dict(name=label, kind=kind, timing=timing, report=report, figs=figs, out=str(out.resolve()),
+    return dict(name=label, kind=kind, timing=timing, report=report, summary=summary, figs=figs,
+                out=str(out.resolve()),
                 hand=hand, frames_saved=(kind == "video" and not a.no_frames),
                 png=rd("timing.png"), pdf=rd("flash_shock_plots.pdf"), tjson=rd("timing.json"),
                 txt=rd("flash_shock_results.txt"), zip=zip_folder(out))
@@ -248,7 +257,75 @@ def group_title(text, active=True):
     st.markdown(f"**{text}**" if active else f":gray[**{text}** · not used with the current choices]")
 
 
+
+_SCROLL_JS = ("<script>setTimeout(function(){var e=window.parent.document.getElementById('results');"
+              "if(e){e.scrollIntoView({behavior:'smooth',block:'start'});}}, 400);</script>")
+
+
+def scroll_to_results():
+    """Convenience only: scroll the page to the Results heading. Never allowed to break the page."""
+    try:
+        if hasattr(st, "iframe"):                 # current Streamlit
+            st.iframe(_SCROLL_JS, height=1)
+        else:                                     # older Streamlit
+            import streamlit.components.v1 as components
+            components.html(_SCROLL_JS, height=0)
+    except Exception:
+        pass
+
 # ---------------------------------------------------------------- display
+def g4(x):
+    return f"{x:.4g}"
+
+
+def one_line(run):
+    """Headline of a run in one sentence, for the banner under the Run button."""
+    s = run["summary"]
+    if s["mode"] == "yield":
+        nom = f"{g4(s['nominal'])} kt" if math.isfinite(s["nominal"]) else "no nominal solution"
+        return (f"nominal source yield {nom}, 95% interval {g4(s['p2_5'])} to {g4(s['p97_5'])} kt")
+    return (f"nominal height of burst {s['nominal']:.1f} m AGL, "
+            f"95% interval {s['p2_5']:.1f} to {s['p97_5']:.1f} m")
+
+
+def show_headline(run):
+    """The answer, first and large: nominal value, median, intervals, warnings."""
+    s = run["summary"]
+    t = run["timing"]
+    with st.container(border=True):
+        if s["mode"] == "yield":
+            st.markdown("### Result: source yield")
+            nom = f"{g4(s['nominal'])} kt" if math.isfinite(s["nominal"]) else "no solution"
+            m = st.columns(4)
+            m[0].metric("Nominal source yield", nom)
+            m[1].metric("Median", f"{g4(s['median'])} kt")
+            m[2].metric("TNT mass, median", f"{s['tnt_t'][2]:.3g} t")
+            m[3].metric("Mean Mach number", f"{s['mean_mach']:.3f}")
+            st.markdown(
+                "| Interval | Yield (kt TNT equivalent) | TNT mass (t, at 4.6 MJ/kg) |\n|---|---|---|\n"
+                f"| **68%** | {g4(s['p16'])} to {g4(s['p84'])} | {s['tnt_t'][1]:.3g} to {s['tnt_t'][3]:.3g} |\n"
+                f"| **95%** | {g4(s['p2_5'])} to {g4(s['p97_5'])} | {s['tnt_t'][0]:.3g} to {s['tnt_t'][4]:.3g} |")
+            st.caption("True source yield (1 kt = 4.184e12 J). Nominal uses the central input values. "
+                       "The median and intervals come from the Monte Carlo, so the median can sit below "
+                       f"the nominal value when the result is skewed. Samples with no shock solution: "
+                       f"{100 * s['none_fraction']:.1f}%.")
+        else:
+            st.markdown("### Result: height of burst")
+            m = st.columns(3)
+            m[0].metric("Nominal height of burst", f"{s['nominal']:.1f} m AGL")
+            m[1].metric("Median", f"{s['median']:.1f} m")
+            m[2].metric("Mean Mach number", "n/a")
+            st.markdown(
+                "| Interval | Height of burst (m above ground) |\n|---|---|\n"
+                f"| **68%** | {s['p16']:.1f} to {s['p84']:.1f} |\n"
+                f"| **95%** | {s['p2_5']:.1f} to {s['p97_5']:.1f} |")
+            st.caption("Vertical-path model for a sensor directly below the burst. Nominal uses the "
+                       "central inputs; the median and intervals come from the Monte Carlo.")
+        for w in s.get("warnings", []):
+            st.warning(w.replace("WARNING: ", ""))
+        st.caption(f"Based on flash-to-bang = {t['dt_s']:.4f} ± {t['u_dt_s']:.4f} s (1σ).")
+
+
 def show_run(run, i):
     """Same sections, same order, for every kind of run."""
     if run.get("error"):
@@ -257,6 +334,7 @@ def show_run(run, i):
     t = run["timing"]
     is_video = run["kind"] == "video"
 
+    show_headline(run)
     st.markdown("#### Timing")
     c = st.columns(4)
     c[0].metric("Flash (s)", f"{t['flash_s']:.4f}" if is_video else "n/a")
@@ -291,11 +369,12 @@ def show_run(run, i):
                    "explosion as the flash. If not, enter the arrival time under Per-video "
                    "settings and run again.")
 
-    st.markdown("#### Solver result")
+    st.markdown("#### Full solver report")
     st.code(run["report"], language="text")
     with st.expander("Solver plots", expanded=True):
         for fig in run["figs"]:
-            st.pyplot(fig)
+            with fs.MPL_LOCK:                 # matplotlib's text parser is not thread-safe
+                st.pyplot(fig)
 
     with st.expander("Frame viewer"):
         frames = sorted((Path(run["out"]) / "frames").glob("f*_t*.jpg")) if is_video else []
@@ -324,16 +403,98 @@ def show_run(run, i):
     st.caption(f"Everything is also saved on this computer in: {run['out']}")
 
 
+# ---------------------------------------------------------------- help
+@st.dialog("How to use this tool", width="large")
+def how_to():
+    quick, options, reading = st.tabs(["Quick start", "Choosing options", "Reading the results"])
+    with quick:
+        st.markdown(
+            "**What it does.** It finds the flash-to-bang time (the delay between the explosion's "
+            "flash and the arrival of its blast wave) from a video, then works out the explosive "
+            "yield, or the height of burst, with the Wei-Hargather blast-wave model. Uncertainties "
+            "are carried through with a Monte Carlo.\n\n"
+            "**The usual job: yield from a video**\n"
+            "1. **Section 1.** Leave *Video file(s)* selected. Click Browse and pick the video. For a very "
+            "large file, paste its path instead.\n"
+            "2. **Section 2.** Leave *Yield* selected. Enter the ground temperature, the distance from "
+            "the explosion to the camera, and the uncertainty of each. Check the elevation.\n"
+            "3. **Section 3.** Skip it unless you need it (see *Choosing options*).\n"
+            "4. **Section 4.** Read the message above the Run button. When it says *Ready*, click "
+            "**Run analysis**.\n"
+            "5. **Results.** The page jumps to the result. Read the yield and its intervals first, then "
+            "look at the timing plot: the red arrival line must sit on the sharp bang from the same "
+            "explosion as the flash.\n\n"
+            "**Greyed-out boxes** are not used with your current choices. Nothing moves or disappears, "
+            "so the page always looks the same.\n\n"
+            "**Other jobs**\n"
+            "- *timing.json from an earlier run*: reuse a timing result, for example to try a different "
+            "temperature or distance without decoding the video again.\n"
+            "- *Type the time*: you already know the flash-to-bang time and its uncertainty.\n"
+            "- *Height of burst*: you know the yield and want the burst height. This assumes a vertical "
+            "path to a sensor directly below the burst, so it does not fit a horizontal range to a "
+            "ground-level event.")
+    with options:
+        st.markdown(
+            "**Temperature and distance matter most.** When the shock has slowed to near the speed of "
+            "sound, small changes in either change the yield a lot. Use the best values you have and "
+            "honest uncertainties.\n\n"
+            "**Shock model: weak or strong?**\n"
+            "- **Weak** is the full Wei-Hargather fit and works from the very strong near field out to "
+            "the acoustic far field. Use it for essentially everything, and always when the mean Mach "
+            "number is below about 10 (for example, a 1500 m range with a 4 s delay is only about "
+            "Mach 1.1).\n"
+            "- **Strong** is only the strong-shock power law. It is valid close to the source, where the "
+            "mean shock speed is above about Mach 10 (t* below 0.02). The report shows the mean Mach "
+            "number and warns if strong is used outside its range.\n\n"
+            "**Burst type.** A *surface* burst reflects off the ground and acts like a free-air burst of "
+            "1.6 to 2.0 times its yield (the *reflection factor*). The tool divides by it so you get "
+            "the true source yield. Choose *air* for a burst well above the ground (factor 1).\n\n"
+            "**When do I need Section 3 (Video options)?** Only when:\n"
+            "- several videos were filmed at **different distances**: give each video its own distance;\n"
+            "- the **red arrival line** on the timing plot is **not on the right bang** (an echo, a "
+            "second explosion, a shout): type the correct arrival time for that video and run again;\n"
+            "- you want to change how frames are saved or the **audio/video sync assumption**. The sync "
+            "assumption is the biggest part of the time uncertainty for a screen recording; use the "
+            "original camera file if you can.\n\n"
+            "Otherwise leave Section 3 alone: the defaults are sensible.")
+    with reading:
+        st.markdown(
+            "**Nominal** is the answer computed from the central input values. **Median** and the "
+            "**68% / 95% intervals** come from the Monte Carlo, which varies time, temperature, "
+            "distance, wind and reflection factor within their uncertainties. When the answer is "
+            "skewed the median sits below the nominal value.\n\n"
+            "**TNT mass** is the yield expressed as a mass of TNT at 4.6 MJ/kg.\n\n"
+            "**Mean Mach number** is the average shock speed over the path divided by the speed of "
+            "sound. Near 1, the answer becomes extremely sensitive to the inputs and the interval "
+            "gets very wide.\n\n"
+            "**Samples with no solution** are those where the wave averaged no faster than sound. If "
+            "more than 2.5% of samples have no solution, the tool warns you to quote an *upper limit "
+            "only*.\n\n"
+            "**Model error.** The intervals include a 20% (1σ) error on the Wei-Hargather energy "
+            "mapping. This is an assumed value: the authors publish no numerical fit error. The full "
+            "solver report also gives the statistical-only interval for comparison. Temperature sets "
+            "the sound speed and density together in the Monte Carlo, so they are not treated as "
+            "separate uncertainties.\n\n"
+            "**Where the files go.** The folder named in Section 4 is created if it is missing, with one "
+            "sub-folder per video. It holds the report, the plots (PDF), `timing.json`, the timing "
+            "diagnostics and, if saved, the frames. You can also download them from the Results "
+            "section.")
+
+
 # ---------------------------------------------------------------- page
-st.set_page_config(page_title="Flash-to-Bang Analysis", layout="wide")
-st.title("Flash-to-Bang Analysis Tool")
+st.set_page_config(page_title="Flash-to-Shock Analysis", layout="wide")
+top_l, top_r = st.columns([5, 1], vertical_alignment="bottom")
+top_l.title("Flash-to-Shock Analysis")
+if top_r.button("ⓘ How to use", help="Step-by-step guide to this page"):
+    how_to()
 st.markdown("**UNCLASSIFIED**  ·  Explosive yield from video flash-to-bang timing and the "
             "Wei-Hargather blast-wave scaling.  Author: C.J. Miko, AFTAC/23 ANS/ANA.")
-st.caption("Work from top to bottom. Nothing moves or disappears: controls that do not apply to "
-           "your choices are greyed out.")
+st.caption("New here? Click ⓘ How to use. Work from top to bottom. Nothing moves or disappears: "
+           "controls that do not apply to your choices are greyed out.")
 
 # ---- 1. timing source
 st.header("1. Timing source")
+st.caption("Where the flash-to-bang time comes from. Choose one; the other two boxes grey out.")
 source = SOURCES[st.radio("Take the flash-to-bang time from:", list(SOURCES), horizontal=True,
                           key="source")]
 
@@ -370,6 +531,8 @@ with st.container(border=True):
 
 # ---- 2. analysis inputs
 st.header("2. Analysis inputs")
+st.caption("What to solve for, and the conditions at the site. Ground temperature has no default "
+           "because it changes the answer a lot; you must enter it.")
 mode = MODES[st.radio("Compute:", list(MODES), horizontal=True, key="mode")]
 
 left, right = st.columns(2)
@@ -381,9 +544,17 @@ with left:
         st.text_input("Temperature uncertainty, 1σ (°C)", key="temp_unc", value=str(DEFAULTS.temp_unc))
         st.text_input("Ground elevation (m above sea level)", key="elev", value=str(DEFAULTS.elevation),
                       help="Set this to the real elevation at the camera.")
-        st.selectbox("Shock model", ["weak", "strong"], key="model",
-                     help="Use 'weak' unless the shock is above about Mach 5.")
-        st.selectbox("Monte Carlo samples", [1000, 5000, 20000], index=1, key="samples")
+        st.selectbox("Shock model", list(MODEL_LABELS), key="model", format_func=MODEL_LABELS.get,
+                     help=MODEL_HELP)
+        if st.session_state.get("model") == "strong":
+            st.caption(":orange[Strong is valid only close to the source (mean Mach number above about "
+                       "10). The report warns if it is used outside that range. Not for a video taken "
+                       "from far away.]")
+        else:
+            st.caption("Weak covers the full range. Choose strong only for close-in, very high-Mach "
+                       "shocks (see ⓘ How to use).")
+        st.selectbox("Monte Carlo samples", [1000, 5000, 20000], index=1, key="samples",
+                     help="More samples give smoother intervals but take longer. 5000 is a good default.")
 with right:
     with st.container(border=True):
         group_title("Yield mode: geometry and burst", mode == "yield")
@@ -415,12 +586,15 @@ with right:
 is_video = source == "video"
 labels = unique_labels([u.name for u in (uploads or [])] + [p_.name for p_ in paths])
 
-st.header("3. Per-video settings and frame extraction")
-st.caption("Used only when the timing source is Video file(s).")
+st.header("3. Video options (optional)")
+st.caption("Used only when the timing source is Video file(s). The defaults suit most recordings, so "
+           "you can usually skip this section.")
 with st.container(border=True):
-    group_title("Per-video settings (optional)", is_video)
-    st.caption("Leave a box blank to use the shared distance from section 2 or the automatic pick. "
-               "Flash and arrival times are in seconds on the recording clock.")
+    group_title("Per-video corrections", is_video)
+    st.caption("Use these only if (a) your videos were filmed at different distances, or (b) the red "
+               "arrival line on the timing plot is not on the right bang, so you need to give the "
+               "time yourself. A blank box means the shared distance from section 2 or the automatic "
+               "pick. Times are in seconds on the recording clock.")
     for lab in (labels or [None]):
         key = lab or "none"
         with st.expander(lab or "No video loaded", expanded=True):
@@ -434,7 +608,8 @@ with st.container(border=True):
             cc[3].text_input("Arrival time override (s)", key=f"ov_b_{key}", disabled=no_video)
 
 with st.container(border=True):
-    group_title("Frame extraction", is_video)
+    group_title("Frame extraction (advanced)", is_video)
+    st.caption("The defaults are fine for normal use.")
     e1, e2 = st.columns(2)
     save = e1.checkbox("Save every frame as a JPEG", value=True, key="save_frames", disabled=not is_video)
     e2.text_input("Saved frame width (pixels)", value=str(DEFAULTS.width), key="frame_w",
@@ -448,9 +623,14 @@ with st.container(border=True):
 
 # ---- 4. run
 st.header("4. Run")
+st.caption("Check the message below. When it says Ready, click Run analysis.")
 out_root = Path(st.text_input("Results folder", value="results",
-                              help="A sub-folder is made for each video.")).expanduser()
-st.caption(f"Results will be saved in: {out_root.resolve()}")
+                              help="Created automatically if it does not exist. Each video gets its "
+                                   "own sub-folder. A relative name starts from the folder where this "
+                                   "app was launched.")).expanduser()
+st.markdown(f"Results will be written to **`{out_root.resolve()}`**")
+st.caption("This folder is created if it does not exist. A relative name such as `results` is "
+           "relative to the folder this app was launched from.")
 
 settings, problems = gather(source, mode, labels, paths, tj_file)
 if problems:
@@ -510,16 +690,30 @@ if run_clicked:
         status.update(label="Done" if not failed else f"Done, {failed} problem(s)",
                       state="complete" if not failed else "error", expanded=False)
     st.session_state["runs"] = runs
+    st.session_state["scroll_to_results"] = True
+
+# ---- one-line answer where the operator is already looking
+_done = [r for r in st.session_state.get("runs", []) if not r.get("error")]
+if _done:
+    st.success("**Done.** The full result is in the Results section below.\n\n" + "\n".join(
+        f"- **{r['name']}**: {one_line(r)}.  Saved in `{r['out']}`" for r in _done))
 
 # ---- results (kept in session state so sliders and downloads do not clear them)
-st.header("Results")
+st.header("Results", anchor="results")
 runs = st.session_state.get("runs", [])
+if st.session_state.pop("scroll_to_results", False):
+    scroll_to_results()
 if not runs:
     st.caption("No results yet. Fill in the sections above and click Run analysis.")
 else:
     ok = [r for r in runs if not r.get("error") and r["kind"] == "video"]
     if len(ok) > 1:
         st.dataframe(pd.DataFrame([dict(Video=r["name"], **{
+            "Nominal": (f"{g4(r['summary']['nominal'])} kt" if r["summary"]["mode"] == "yield"
+                        else f"{r['summary']['nominal']:.1f} m"),
+            "95% interval": (f"{g4(r['summary']['p2_5'])} to {g4(r['summary']['p97_5'])} kt"
+                             if r["summary"]["mode"] == "yield"
+                             else f"{r['summary']['p2_5']:.1f} to {r['summary']['p97_5']:.1f} m"),
             "Flash (s)": r["timing"]["flash_s"], "Arrival (s)": r["timing"]["bang_s"],
             "Flash-to-bang (s)": r["timing"]["dt_s"], "1σ (s)": r["timing"]["u_dt_s"],
             "Arrival picked by": r["timing"]["method"]}) for r in ok]), hide_index=True)

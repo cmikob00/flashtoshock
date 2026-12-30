@@ -29,12 +29,14 @@ SOURCES = {"Video file(s)": "video",
            "timing.json from an earlier run": "json",
            "Type the time": "typed"}
 MODES = {"Yield (given distance)": "yield", "Height of burst (given yield)": "hob"}
-MODEL_LABELS = {"weak": "weak (recommended)", "strong": "strong (close-in, high Mach only)"}
-MODEL_HELP = ("Weak (default): the full Wei-Hargather fit. It covers the whole range from the very "
-              "strong near field out to the acoustic far field, so use it unless you have a reason "
-              "not to. Strong: the strong-shock power law only (radius grows as time^0.4). It is "
-              "valid only very close to the source, where the mean shock speed is above about "
-              "Mach 10 (t* below 0.02). The report warns when strong is used outside that range.")
+MODEL_LABELS = {"auto": "auto-sense (recommended)", "weak": "weak (force)",
+                "strong": "strong (force; close-in only)"}
+MODEL_HELP = ("Auto (default): senses whether the shock is strong or weak and uses the matching model. "
+              "It uses the weak model unless the shock is clearly strong (t* below 0.0133, a mean Mach "
+              "number above about 13). Weak: always the full Wei-Hargather fit. Strong: always the "
+              "strong-shock power law (radius grows as time^0.4), valid only very close to the "
+              "source. The report says which model was used and warns if a forced choice disagrees "
+              "with what was sensed.")
 
 
 # ---------------------------------------------------------------- defaults
@@ -283,9 +285,10 @@ def one_line(run):
     s = run["summary"]
     if s["mode"] == "yield":
         nom = f"{g4(s['nominal'])} kt" if math.isfinite(s["nominal"]) else "no nominal solution"
-        return (f"nominal source yield {nom}, 95% interval {g4(s['p2_5'])} to {g4(s['p97_5'])} kt")
+        return (f"nominal source yield {nom}, 95% interval {g4(s['p2_5'])} to {g4(s['p97_5'])} kt "
+                f"({s['regime']} shock model)")
     return (f"nominal height of burst {s['nominal']:.1f} m AGL, "
-            f"95% interval {s['p2_5']:.1f} to {s['p97_5']:.1f} m")
+            f"95% interval {s['p2_5']:.1f} to {s['p97_5']:.1f} m ({s['regime']} shock model)")
 
 
 def show_headline(run):
@@ -321,6 +324,13 @@ def show_headline(run):
                 f"| **95%** | {s['p2_5']:.1f} to {s['p97_5']:.1f} |")
             st.caption("Vertical-path model for a sensor directly below the burst. Nominal uses the "
                        "central inputs; the median and intervals come from the Monte Carlo.")
+        tx = f"t* = {s['t_star']:.3g}" if math.isfinite(s["t_star"]) else "t* undefined"
+        st.caption(f"Shock model used: **{s['regime']}** ({s['regime_source']}; {tx}).")
+        if s["model"] == "auto" and s["regime"] == "strong":
+            st.info("The shock was sensed to be in the strong regime, so the strong-shock model was used.")
+        for note in s.get("regime_notes", []):
+            if note.startswith(("Note:", "Nominal under")):
+                st.caption(note)
         for w in s.get("warnings", []):
             st.warning(w.replace("WARNING: ", ""))
         st.caption(f"Based on flash-to-bang = {t['dt_s']:.4f} ± {t['u_dt_s']:.4f} s (1σ).")
@@ -438,14 +448,15 @@ def how_to():
             "**Temperature and distance matter most.** When the shock has slowed to near the speed of "
             "sound, small changes in either change the yield a lot. Use the best values you have and "
             "honest uncertainties.\n\n"
-            "**Shock model: weak or strong?**\n"
-            "- **Weak** is the full Wei-Hargather fit and works from the very strong near field out to "
-            "the acoustic far field. Use it for essentially everything, and always when the mean Mach "
-            "number is below about 10 (for example, a 1500 m range with a 4 s delay is only about "
-            "Mach 1.1).\n"
-            "- **Strong** is only the strong-shock power law. It is valid close to the source, where the "
-            "mean shock speed is above about Mach 10 (t* below 0.02). The report shows the mean Mach "
-            "number and warns if strong is used outside its range.\n\n"
+            "**Shock model: auto, weak or strong?**\n"
+            "- **Auto** (default) senses the regime and picks for you. It uses the weak model unless "
+            "the shock is clearly strong (t* below 0.0133, a mean Mach number above about 13). Almost "
+            "every distant observation is weak: a 1500 m range with a 4 s delay is only about Mach 1.1.\n"
+            "- **Weak** forces the full Wei-Hargather fit, which works from the near field out to the "
+            "acoustic far field.\n"
+            "- **Strong** forces the strong-shock power law, valid only close to the source. The report "
+            "warns if a forced choice disagrees with what was sensed, and shows what the other model "
+            "would have given when the shock is strong or near the switch.\n\n"
             "**Burst type.** A *surface* burst reflects off the ground and acts like a free-air burst of "
             "1.6 to 2.0 times its yield (the *reflection factor*). The tool divides by it so you get "
             "the true source yield. Choose *air* for a burst well above the ground (factor 1).\n\n"
@@ -475,6 +486,10 @@ def how_to():
             "solver report also gives the statistical-only interval for comparison. Temperature sets "
             "the sound speed and density together in the Monte Carlo, so they are not treated as "
             "separate uncertainties.\n\n"
+            "**Shock model used.** The result card names the model that produced the answer and "
+            "whether auto-sense or you chose it. Near the strong/weak switch, or when the shock is "
+            "strong, the card also shows what the other model would have given. The two agree at the "
+            "switch, so the answer does not jump across it.\n\n"
             "**Where the files go.** The folder named in Section 4 is created if it is missing, with one "
             "sub-folder per video. It holds the report, the plots (PDF), `timing.json`, the timing "
             "diagnostics and, if saved, the frames. You can also download them from the Results "
@@ -546,13 +561,16 @@ with left:
                       help="Set this to the real elevation at the camera.")
         st.selectbox("Shock model", list(MODEL_LABELS), key="model", format_func=MODEL_LABELS.get,
                      help=MODEL_HELP)
-        if st.session_state.get("model") == "strong":
-            st.caption(":orange[Strong is valid only close to the source (mean Mach number above about "
-                       "10). The report warns if it is used outside that range. Not for a video taken "
-                       "from far away.]")
+        _m = st.session_state.get("model", "auto")
+        if _m == "strong":
+            st.caption(":orange[Strong is forced: valid only close to the source (mean Mach number above "
+                       "about 13). The report warns if it is used outside that range. Not for a video "
+                       "taken from far away.]")
+        elif _m == "weak":
+            st.caption("Weak is forced. The report warns if the shock is sensed to be strong.")
         else:
-            st.caption("Weak covers the full range. Choose strong only for close-in, very high-Mach "
-                       "shocks (see ⓘ How to use).")
+            st.caption("Auto uses weak unless the shock is sensed to be strong. The result shows which "
+                       "was used (see ⓘ How to use).")
         st.selectbox("Monte Carlo samples", [1000, 5000, 20000], index=1, key="samples",
                      help="More samples give smoother intervals but take longer. 5000 is a good default.")
 with right:
@@ -640,7 +658,8 @@ else:
             "json": f"time from timing.json ({settings.get('t', 0):.4f} ± {settings.get('u', 0):.4f} s)",
             "typed": f"typed time ({settings.get('t', 0):.4f} ± {settings.get('u', 0):.4f} s)"}[source]
     st.success(f"**Ready.** {what}; "
-               f"{'yield' if mode == 'yield' else 'height of burst'} mode, {settings['model']} shock model.")
+               f"{'yield' if mode == 'yield' else 'height of burst'} mode, "
+               f"{'auto-sense' if settings['model'] == 'auto' else settings['model']} shock model.")
 
 b1, b2 = st.columns([1, 6])
 run_clicked = b1.button("Run analysis", type="primary")
@@ -715,6 +734,7 @@ else:
                              if r["summary"]["mode"] == "yield"
                              else f"{r['summary']['p2_5']:.1f} to {r['summary']['p97_5']:.1f} m"),
             "Flash (s)": r["timing"]["flash_s"], "Arrival (s)": r["timing"]["bang_s"],
+            "Shock model": r["summary"]["regime"],
             "Flash-to-bang (s)": r["timing"]["dt_s"], "1σ (s)": r["timing"]["u_dt_s"],
             "Arrival picked by": r["timing"]["method"]}) for r in ok]), hide_index=True)
     if len(runs) > 1:
